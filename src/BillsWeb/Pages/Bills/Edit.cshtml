@@ -43,13 +43,10 @@
         @if (Model.Household is not null)
         {
             <div class="form-group">
-                <label for="ShareWith">Who can see this bill?</label>
-                <select asp-for="ShareWith" class="form-control">
+                <label asp-for="ShareType">Who can see this bill?</label>
+                <select asp-for="ShareType" class="form-control" id="shareTypeSelect">
                     <option value="household">Whole Household (@Model.Household.Name)</option>
-                    @foreach (var member in Model.Household.Members.Where(m => !string.Equals(m.Username, Model.CurrentUsername, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        <option value="@member.Email">Only @member.Username</option>
-                    }
+                    <option value="email">Specific User by Email</option>
                     <option value="private">Just Me</option>
                 </select>
                 <small class="form-text text-muted">Choose who sees this bill in their bill list</small>
@@ -57,8 +54,21 @@
         }
         else
         {
-            <input type="hidden" asp-for="ShareWith" value="private" />
+            <div class="form-group">
+                <label asp-for="ShareType">Who can see this bill?</label>
+                <select asp-for="ShareType" class="form-control" id="shareTypeSelect">
+                    <option value="private">Just Me</option>
+                    <option value="email">Specific User by Email</option>
+                </select>
+            </div>
         }
+
+        <div class="form-group" id="shareEmailGroup" style="display: @(string.Equals(Model.ShareType, "email", StringComparison.OrdinalIgnoreCase) ? "block" : "none");">
+            <label asp-for="ShareWithEmail">User Email</label>
+            <input asp-for="ShareWithEmail" class="form-control" type="email" placeholder="user@example.com" />
+            <small class="form-text text-muted">A share invitation email will be sent to this account.</small>
+            <span asp-validation-for="ShareWithEmail" class="text-danger"></span>
+        </div>
 
         <div class="form-check">
             <input asp-for="Input.IsPaid" class="form-check-input" type="checkbox" />
@@ -80,6 +90,26 @@
 @section Scripts {
     <partial name="_ValidationScriptsPartial" />
     <script>
+        (function() {
+            var shareTypeSelect = document.getElementById('shareTypeSelect');
+            var shareEmailGroup = document.getElementById('shareEmailGroup');
+            var shareEmailInput = document.getElementById('ShareWithEmail');
+
+            function toggleShareEmail() {
+                if (!shareTypeSelect || !shareEmailGroup) return;
+                var show = shareTypeSelect.value === 'email';
+                shareEmailGroup.style.display = show ? 'block' : 'none';
+                if (shareEmailInput) {
+                    shareEmailInput.required = show;
+                }
+            }
+
+            if (shareTypeSelect) {
+                shareTypeSelect.addEventListener('change', toggleShareEmail);
+                toggleShareEmail();
+            }
+        })();
+
         document.getElementById('Input_IsPaid').addEventListener('change', function() {
             document.getElementById('paidDateGroup').style.display = this.checked ? 'block' : 'none';
         });

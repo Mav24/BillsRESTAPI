@@ -25,6 +25,7 @@
                 sharedBy     = b.SharedBy,
                 shareWith    = b.ShareWith,
                 sharedWith   = b.SharedWithNames,
+                hasPendingPaymentRequest = Model.MyPendingPaymentRequestBillIds.Contains(b.Id),
                 editUrl      = !b.IsShared ? $"{Request.PathBase}/bills/edit/{b.Id}" : null
             }).ToList()
         )
@@ -35,6 +36,106 @@
     <h1>My Bills</h1>
     <a asp-page="/Bills/Create" class="btn btn-primary">Add New Bill</a>
 </div>
+
+@if (!string.IsNullOrEmpty(Model.Message))
+{
+    <div class="alert alert-success alert-dismissible fade show" role="alert">
+        @Model.Message
+        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+    </div>
+}
+
+@if (!string.IsNullOrEmpty(Model.ErrorMessage))
+{
+    <div class="alert alert-danger alert-dismissible fade show" role="alert">
+        @Model.ErrorMessage
+        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+    </div>
+}
+
+@if (!string.IsNullOrWhiteSpace(Model.IncomingShareToken) && !Model.PendingInvitations.Any())
+{
+    <div class="card mb-4 border-primary">
+        <div class="card-body">
+            <h2 class="h5 mb-2">Bill Share Invitation Link</h2>
+            <p class="mb-3">You received a bill share invitation by email. Would you like to accept or decline it?</p>
+            <div class="d-flex gap-2 flex-wrap">
+                <form method="post" asp-page-handler="AcceptInvitationToken" asp-route-year="@Model.Year" asp-route-month="@Model.Month">
+                    <input type="hidden" name="shareToken" value="@Model.IncomingShareToken" />
+                    <button type="submit" class="btn btn-success">Accept Invitation</button>
+                </form>
+                <form method="post" asp-page-handler="DeclineInvitationToken" asp-route-year="@Model.Year" asp-route-month="@Model.Month">
+                    <input type="hidden" name="shareToken" value="@Model.IncomingShareToken" />
+                    <button type="submit" class="btn btn-outline-danger">Decline Invitation</button>
+                </form>
+            </div>
+        </div>
+    </div>
+}
+
+@if (Model.PendingInvitations.Any())
+{
+    <div class="card mb-4">
+        <div class="card-body">
+            <h2 class="h5 mb-3">Pending Bill Invitations</h2>
+            <div class="list-group">
+                @foreach (var invitation in Model.PendingInvitations)
+                {
+                    <div class="list-group-item d-flex justify-content-between align-items-start flex-wrap gap-2">
+                        <div>
+                            <strong>@invitation.FromUsername</strong> shared <strong>@invitation.BillName</strong>
+                            <div class="text-muted small">
+                                Amount: @invitation.Amount.ToString("C") · Due: @invitation.Date.ToString("MMM dd, yyyy") · Expires: @invitation.ExpiresAt.ToString("MMM dd, yyyy")
+                            </div>
+                        </div>
+                        <div class="d-flex gap-2">
+                            <form method="post" asp-page-handler="AcceptInvitation" asp-route-year="@Model.Year" asp-route-month="@Model.Month">
+                                <input type="hidden" name="invitationId" value="@invitation.Id" />
+                                <button type="submit" class="btn btn-sm btn-success">Accept</button>
+                            </form>
+                            <form method="post" asp-page-handler="DeclineInvitation" asp-route-year="@Model.Year" asp-route-month="@Model.Month">
+                                <input type="hidden" name="invitationId" value="@invitation.Id" />
+                                <button type="submit" class="btn btn-sm btn-outline-danger">Decline</button>
+                            </form>
+                        </div>
+                    </div>
+                }
+            </div>
+        </div>
+    </div>
+}
+
+@if (Model.PendingOwnerPaymentRequests.Any())
+{
+    <div class="card mb-4">
+        <div class="card-body">
+            <h2 class="h5 mb-3">Payment Approval Requests</h2>
+            <div class="list-group">
+                @foreach (var request in Model.PendingOwnerPaymentRequests)
+                {
+                    <div class="list-group-item d-flex justify-content-between align-items-start flex-wrap gap-2">
+                        <div>
+                            <strong>@request.RequesterUsername</strong> marked <strong>@request.BillName</strong> as paid.
+                            <div class="text-muted small">
+                                Amount: @request.Amount.ToString("C") · Due: @request.Date.ToString("MMM dd, yyyy") · Requested: @request.RequestedAt.ToString("MMM dd, yyyy h:mm tt")
+                            </div>
+                        </div>
+                        <div class="d-flex gap-2">
+                            <form method="post" asp-page-handler="ApprovePaymentRequest" asp-route-year="@Model.Year" asp-route-month="@Model.Month">
+                                <input type="hidden" name="requestId" value="@request.Id" />
+                                <button type="submit" class="btn btn-sm btn-success">Approve</button>
+                            </form>
+                            <form method="post" asp-page-handler="RejectPaymentRequest" asp-route-year="@Model.Year" asp-route-month="@Model.Month">
+                                <input type="hidden" name="requestId" value="@request.Id" />
+                                <button type="submit" class="btn btn-sm btn-outline-danger">Reject</button>
+                            </form>
+                        </div>
+                    </div>
+                }
+            </div>
+        </div>
+    </div>
+}
 
 <div class="calendar-container">
     <!-- Monthly Summary Bar -->
@@ -135,6 +236,12 @@
         {
             <form id="delete-form-@bill.Id" method="post" asp-page-handler="Delete" asp-route-id="@bill.Id" style="display:none;"></form>
         }
+        @foreach (var bill in dayBills.Where(b => b.IsShared))
+        {
+            <form id="payment-request-form-@bill.Id" method="post" asp-page-handler="RequestPaymentApproval" asp-route-year="@Model.Year" asp-route-month="@Model.Month" style="display:none;">
+                <input type="hidden" name="billId" value="@bill.Id" />
+            </form>
+        }
     }
 </div>
 
@@ -158,6 +265,18 @@
             var paidInfo = b.isPaid && b.paidDate
                 ? '<p><strong>Paid On:</strong> ' + b.paidDate + '</p>'
                 : '';
+            var requestPaymentBtn = '';
+            if (b.isShared && !b.isPaid) {
+                if (b.hasPendingPaymentRequest) {
+                    requestPaymentBtn = '<div class="detail-bill-actions">' +
+                        '<button class="btn btn-sm btn-secondary" disabled>Payment Approval Pending</button>' +
+                    '</div>';
+                } else {
+                    requestPaymentBtn = '<div class="detail-bill-actions">' +
+                        '<button onclick="submitPaymentRequest(' + b.id + ')" class="btn btn-sm btn-primary">Mark Paid (Request Owner Approval)</button>' +
+                    '</div>';
+                }
+            }
                 var editBtn = !b.isShared && b.editUrl
                     ? '<div class="detail-bill-actions">' +
                           '<a href="' + b.editUrl + '" class="btn btn-sm btn-secondary">Edit</a>' +
@@ -173,6 +292,7 @@
                 '<p><strong>Due:</strong> ' + b.date + '</p>' +
                 splitInfo +
                 paidInfo +
+                requestPaymentBtn +
                 editBtn +
                 '</div>';
         }).join('');
@@ -202,6 +322,11 @@
                 function submitDelete(id) {
                     if (confirm('Are you sure you want to delete this bill?')) {
                         document.getElementById('delete-form-' + id).submit();
+                    }
+                }
+                function submitPaymentRequest(id) {
+                    if (confirm('Send payment confirmation request to the bill owner?')) {
+                        document.getElementById('payment-request-form-' + id).submit();
                     }
                 }
             </script>

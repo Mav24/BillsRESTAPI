@@ -15,6 +15,16 @@ public interface IBillsApiClient
     Task<bool> ShareBillAsync(int billId, string email, string token);
     Task<bool> UnshareBillAsync(int billId, string email, string token);
     Task<List<BillShareViewModel>> GetBillSharesAsync(int billId, string token);
+    Task<List<BillShareInvitationViewModel>> GetPendingBillShareInvitationsAsync(string token);
+    Task<bool> AcceptBillShareInvitationAsync(string invitationId, string token);
+    Task<bool> DeclineBillShareInvitationAsync(string invitationId, string token);
+    Task<(bool Success, string? ErrorMessage)> AcceptBillShareInvitationByTokenAsync(string invitationToken, string token);
+    Task<(bool Success, string? ErrorMessage)> DeclineBillShareInvitationByTokenAsync(string invitationToken, string token);
+    Task<(bool Success, string? ErrorMessage)> RequestBillPaymentApprovalAsync(int billId, string token);
+    Task<List<BillPaymentApprovalRequestViewModel>> GetPendingOwnerPaymentApprovalRequestsAsync(string token);
+    Task<List<MyPendingPaymentApprovalRequestViewModel>> GetMyPendingPaymentApprovalRequestsAsync(string token);
+    Task<(bool Success, string? ErrorMessage)> ApproveBillPaymentRequestAsync(string requestId, string token);
+    Task<(bool Success, string? ErrorMessage)> RejectBillPaymentRequestAsync(string requestId, string token);
     Task<HouseholdViewModel?> GetMyHouseholdAsync(string token);
     Task<bool> CreateHouseholdAsync(string name, string token);
     Task<bool> InviteToHouseholdAsync(string email, bool shareExistingBills, string token);

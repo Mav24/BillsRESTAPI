@@ -198,6 +198,194 @@ public class BillsApiClient : IBillsApiClient
         return JsonSerializer.Deserialize<List<BillShareViewModel>>(json, _jsonOptions) ?? new List<BillShareViewModel>();
     }
 
+    public async Task<List<BillShareInvitationViewModel>> GetPendingBillShareInvitationsAsync(string token)
+    {
+        _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var response = await _httpClient.GetAsync("bills/share-invitations/pending");
+        if (!response.IsSuccessStatusCode)
+            return new List<BillShareInvitationViewModel>();
+
+        var json = await response.Content.ReadAsStringAsync();
+        return JsonSerializer.Deserialize<List<BillShareInvitationViewModel>>(json, _jsonOptions) ?? new List<BillShareInvitationViewModel>();
+    }
+
+    public async Task<bool> AcceptBillShareInvitationAsync(string invitationId, string token)
+    {
+        _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var response = await _httpClient.PostAsync($"bills/share-invitations/{Uri.EscapeDataString(invitationId)}/accept", null);
+        return response.IsSuccessStatusCode;
+    }
+
+    public async Task<bool> DeclineBillShareInvitationAsync(string invitationId, string token)
+    {
+        _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var response = await _httpClient.PostAsync($"bills/share-invitations/{Uri.EscapeDataString(invitationId)}/decline", null);
+        return response.IsSuccessStatusCode;
+    }
+
+    public async Task<(bool Success, string? ErrorMessage)> AcceptBillShareInvitationByTokenAsync(string invitationToken, string token)
+    {
+        _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var request = new { token = invitationToken };
+        var content = new StringContent(JsonSerializer.Serialize(request), Encoding.UTF8, "application/json");
+        var response = await _httpClient.PostAsync("bills/share-invitations/accept", content);
+
+        if (response.IsSuccessStatusCode)
+        {
+            return (true, null);
+        }
+
+        var json = await response.Content.ReadAsStringAsync();
+        try
+        {
+            var errorObj = JsonSerializer.Deserialize<JsonElement>(json);
+            if (errorObj.TryGetProperty("error", out var errorProp))
+            {
+                return (false, errorProp.GetString());
+            }
+        }
+        catch
+        {
+        }
+
+        return (false, "Failed to accept invitation token.");
+    }
+
+    public async Task<(bool Success, string? ErrorMessage)> DeclineBillShareInvitationByTokenAsync(string invitationToken, string token)
+    {
+        _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var request = new { token = invitationToken };
+        var content = new StringContent(JsonSerializer.Serialize(request), Encoding.UTF8, "application/json");
+        var response = await _httpClient.PostAsync("bills/share-invitations/decline", content);
+
+        if (response.IsSuccessStatusCode)
+        {
+            return (true, null);
+        }
+
+        var json = await response.Content.ReadAsStringAsync();
+        try
+        {
+            var errorObj = JsonSerializer.Deserialize<JsonElement>(json);
+            if (errorObj.TryGetProperty("error", out var errorProp))
+            {
+                return (false, errorProp.GetString());
+            }
+        }
+        catch
+        {
+        }
+
+        return (false, "Failed to decline invitation token.");
+    }
+
+    public async Task<(bool Success, string? ErrorMessage)> RequestBillPaymentApprovalAsync(int billId, string token)
+    {
+        _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var response = await _httpClient.PostAsync($"bills/{billId}/payment-request", null);
+        if (response.IsSuccessStatusCode)
+        {
+            return (true, null);
+        }
+
+        var json = await response.Content.ReadAsStringAsync();
+        try
+        {
+            var errorObj = JsonSerializer.Deserialize<JsonElement>(json);
+            if (errorObj.TryGetProperty("error", out var errorProp))
+            {
+                return (false, errorProp.GetString());
+            }
+        }
+        catch
+        {
+        }
+
+        return (false, "Failed to request payment approval.");
+    }
+
+    public async Task<List<BillPaymentApprovalRequestViewModel>> GetPendingOwnerPaymentApprovalRequestsAsync(string token)
+    {
+        _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var response = await _httpClient.GetAsync("bills/payment-approval-requests/pending-owner");
+        if (!response.IsSuccessStatusCode)
+            return new List<BillPaymentApprovalRequestViewModel>();
+
+        var json = await response.Content.ReadAsStringAsync();
+        return JsonSerializer.Deserialize<List<BillPaymentApprovalRequestViewModel>>(json, _jsonOptions) ?? new List<BillPaymentApprovalRequestViewModel>();
+    }
+
+    public async Task<List<MyPendingPaymentApprovalRequestViewModel>> GetMyPendingPaymentApprovalRequestsAsync(string token)
+    {
+        _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var response = await _httpClient.GetAsync("bills/payment-approval-requests/my-pending");
+        if (!response.IsSuccessStatusCode)
+            return new List<MyPendingPaymentApprovalRequestViewModel>();
+
+        var json = await response.Content.ReadAsStringAsync();
+        return JsonSerializer.Deserialize<List<MyPendingPaymentApprovalRequestViewModel>>(json, _jsonOptions) ?? new List<MyPendingPaymentApprovalRequestViewModel>();
+    }
+
+    public async Task<(bool Success, string? ErrorMessage)> ApproveBillPaymentRequestAsync(string requestId, string token)
+    {
+        _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var response = await _httpClient.PostAsync($"bills/payment-approval-requests/{Uri.EscapeDataString(requestId)}/approve", null);
+        if (response.IsSuccessStatusCode)
+        {
+            return (true, null);
+        }
+
+        var json = await response.Content.ReadAsStringAsync();
+        try
+        {
+            var errorObj = JsonSerializer.Deserialize<JsonElement>(json);
+            if (errorObj.TryGetProperty("error", out var errorProp))
+            {
+                return (false, errorProp.GetString());
+            }
+        }
+        catch
+        {
+        }
+
+        return (false, "Failed to approve payment request.");
+    }
+
+    public async Task<(bool Success, string? ErrorMessage)> RejectBillPaymentRequestAsync(string requestId, string token)
+    {
+        _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+        var response = await _httpClient.PostAsync($"bills/payment-approval-requests/{Uri.EscapeDataString(requestId)}/reject", null);
+        if (response.IsSuccessStatusCode)
+        {
+            return (true, null);
+        }
+
+        var json = await response.Content.ReadAsStringAsync();
+        try
+        {
+            var errorObj = JsonSerializer.Deserialize<JsonElement>(json);
+            if (errorObj.TryGetProperty("error", out var errorProp))
+            {
+                return (false, errorProp.GetString());
+            }
+        }
+        catch
+        {
+        }
+
+        return (false, "Failed to reject payment request.");
+    }
+
     public async Task<HouseholdViewModel?> GetMyHouseholdAsync(string token)
     {
         _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);

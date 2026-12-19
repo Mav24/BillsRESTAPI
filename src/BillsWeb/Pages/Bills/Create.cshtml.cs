@@ -2,6 +2,7 @@ using BillsWeb.Models;
 using BillsWeb.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.RazorPages;
+using System.ComponentModel.DataAnnotations;
 
 namespace BillsWeb.Pages.Bills;
 
@@ -17,6 +18,13 @@ public class CreateBillModel : PageModel
 
     [BindProperty]
     public string? ShareWith { get; set; }
+
+    [BindProperty]
+    public string ShareType { get; set; } = "private";
+
+    [BindProperty]
+    [EmailAddress]
+    public string? ShareWithEmail { get; set; }
 
     public string? ErrorMessage { get; set; }
 
@@ -42,6 +50,7 @@ public class CreateBillModel : PageModel
 
         CurrentUsername = HttpContext.Session.GetString("Username");
         Household = await _apiClient.GetMyHouseholdAsync(token);
+        ShareType = Household is not null ? "household" : "private";
         return Page();
     }
 
@@ -60,9 +69,30 @@ public class CreateBillModel : PageModel
             return Page();
         }
 
+        CurrentUsername = HttpContext.Session.GetString("Username");
+        Household = await _apiClient.GetMyHouseholdAsync(token);
+
         // AmountOverMinimum stores what they owe; default to 0 (you pay the full amount)
         Input.AmountOverMinimum = TheyOwe ?? 0;
-        Input.ShareWith = ShareWith ?? "private";
+
+        if (string.Equals(ShareType, "email", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(ShareWithEmail) || !new EmailAddressAttribute().IsValid(ShareWithEmail.Trim()))
+            {
+                ErrorMessage = "Please enter a valid user email to share with.";
+                return Page();
+            }
+
+            Input.ShareWith = ShareWithEmail.Trim();
+        }
+        else if (string.Equals(ShareType, "household", StringComparison.OrdinalIgnoreCase) && Household is not null)
+        {
+            Input.ShareWith = "household";
+        }
+        else
+        {
+            Input.ShareWith = "private";
+        }
 
         var (result, errorMessage) = await _apiClient.CreateBillAsync(Input, token);
 

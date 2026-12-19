@@ -13,6 +13,9 @@ public class LoginModel : PageModel
     public LoginViewModel Input { get; set; } = new();
 
     public string? ErrorMessage { get; set; }
+
+    [BindProperty(SupportsGet = true)]
+    public string? ReturnUrl { get; set; }
     
     public bool LoginSuccess { get; set; } = false;
 
@@ -25,6 +28,11 @@ public class LoginModel : PageModel
     {
         if (HttpContext.Session.GetString("Token") != null)
         {
+            if (!string.IsNullOrWhiteSpace(ReturnUrl) && Url.IsLocalUrl(ReturnUrl))
+            {
+                return LocalRedirect(ReturnUrl);
+            }
+
             return RedirectToPage("/Bills/Calendar");
         }
 
@@ -100,6 +108,11 @@ public class LoginModel : PageModel
             catch { /* best-effort, ignore on failure */ }
 
             System.Diagnostics.Debug.WriteLine("Login complete, redirecting to /Bills/Calendar");
+            if (!string.IsNullOrWhiteSpace(ReturnUrl) && Url.IsLocalUrl(ReturnUrl))
+            {
+                return LocalRedirect(ReturnUrl);
+            }
+
             return RedirectToPage("/Bills/Calendar");
         }
         catch (HttpRequestException ex)

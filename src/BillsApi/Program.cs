@@ -421,6 +421,18 @@ app.MapDelete("/auth/account", async (BillsDbContext db, ClaimsPrincipal user) =
     var sharesWith = await db.BillShares.Where(s => s.SharedWithUserId == userId).ToListAsync();
     db.BillShares.RemoveRange(sharesWith);
 
+    // Delete all pending bill share invitations sent by or sent to this user
+    var pendingShareInvitations = await db.BillShareInvitations
+        .Where(i => i.FromUserId == userId || i.ToUserId == userId)
+        .ToListAsync();
+    db.BillShareInvitations.RemoveRange(pendingShareInvitations);
+
+    // Delete bill payment approval requests owned by or requested by this user
+    var pendingPaymentApprovals = await db.BillPaymentApprovalRequests
+        .Where(r => r.OwnerUserId == userId || r.RequesterUserId == userId)
+        .ToListAsync();
+    db.BillPaymentApprovalRequests.RemoveRange(pendingPaymentApprovals);
+
     // Delete the user
     db.Users.Remove(userEntity);
 
@@ -625,7 +637,7 @@ app.MapGet("/bills/{id}", async (int id, BillsDbContext db, ClaimsPrincipal user
 .RequireAuthorization()
 .WithName("GetBillById");
 // POST /bills - Create a new bill with visibility control
-app.MapPost("/bills", async (BillInput input, BillsDbContext db, ClaimsPrincipal user) =>
+app.MapPost("/bills", async (BillInput input, BillsDbContext db, ClaimsPrincipal user, BillsApi.Services.IEmailSender emailSender, IConfiguration config, ILogger<Program> logger) =>
 {
     var userId = user.FindFirstValue(ClaimTypes.NameIdentifier)!;
     var userEntity = await db.Users.FirstOrDefaultAsync(u => u.Id == userId);
@@ -691,18 +703,76 @@ app.MapPost("/bills", async (BillInput input, BillsDbContext db, ClaimsPrincipal
     db.Bills.Add(bill);
     await db.SaveChangesAsync();
 
-    // Create BillShare if sharing with a specific person
+    // Create pending invitation if sharing with a specific person
     if (shareTarget is not null)
     {
-        var share = new BillShare
+        var existingShare = await db.BillShares
+            .FirstOrDefaultAsync(s => s.BillId == bill.Id && s.SharedWithUserId == shareTarget.Id);
+
+        if (existingShare is not null)
         {
+            return Results.BadRequest(new { error = "This bill is already shared with that user" });
+        }
+
+        // Remove any existing active invitation for this bill+recipient
+        var existingInvitations = await db.BillShareInvitations
+            .Where(i => i.BillId == bill.Id &&
+                        i.ToUserId == shareTarget.Id &&
+                        !i.Accepted &&
+                        !i.Declined &&
+                        i.ExpiresAt > DateTime.UtcNow)
+            .ToListAsync();
+        db.BillShareInvitations.RemoveRange(existingInvitations);
+
+        var tokenBytes = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        var token = Convert.ToBase64String(tokenBytes);
+
+        using var sha = System.Security.Cryptography.SHA256.Create();
+        var tokenHash = BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(token))).Replace("-", "").ToLowerInvariant();
+
+        var invitation = new BillShareInvitation
+        {
+            Id = Guid.NewGuid().ToString(),
             BillId = bill.Id,
-            SharedByUserId = userId,
-            SharedWithUserId = shareTarget.Id,
-            SharedAt = DateTime.UtcNow
+            FromUserId = userId,
+            ToUserId = shareTarget.Id,
+            ToEmail = shareTarget.Email,
+            TokenHash = tokenHash,
+            CreatedAt = DateTime.UtcNow,
+            ExpiresAt = DateTime.UtcNow.AddDays(7),
+            Accepted = false,
+            Declined = false
         };
-        db.BillShares.Add(share);
+
+        db.BillShareInvitations.Add(invitation);
         await db.SaveChangesAsync();
+
+        var baseUrl = config["Auth:BillShareInvitationBaseUrl"]
+                      ?? config["AppLinks:WebAppUrl"]
+                      ?? "";
+
+        var acceptLink = string.IsNullOrWhiteSpace(baseUrl)
+            ? $"Token: {token}"
+            : $"{baseUrl.TrimEnd('/')}/Bills/Calendar?shareToken={Uri.EscapeDataString(token)}";
+
+        var html = $@"
+            <h2>{userEntity.Username} shared a bill with you</h2>
+            <p><strong>{bill.BillName}</strong> for <strong>{bill.Amount:C}</strong> was shared with your account.</p>
+            <p>Please review and accept this bill share in your Bills app/web account.</p>
+            <p>Share token: <code>{token}</code></p>
+            <p>Quick link: <a href=""{acceptLink}"">Open Bills</a></p>
+            <p><em>This request expires in 7 days.</em></p>
+        ";
+
+        try
+        {
+            await emailSender.SendAsync(shareTarget.Email, $"Bill share request from {userEntity.Username}", html);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to send bill share invitation email to {Email}", shareTarget.Email);
+            return Results.Problem("Bill created, but failed to send share invitation email");
+        }
     }
 
     return Results.Created($"/bills/{bill.Id}", new
@@ -1342,6 +1412,506 @@ app.MapDelete("/households", async (BillsDbContext db, ClaimsPrincipal user) =>
 .WithName("DeleteHousehold");
 
 // ============ BILL SHARING ENDPOINTS ============
+
+// POST /bills/{id}/payment-request - Recipient requests owner approval to mark shared bill paid
+app.MapPost("/bills/{id}/payment-request", async (int id, BillsDbContext db, ClaimsPrincipal user, BillsApi.Services.IEmailSender emailSender, IConfiguration config, ILogger<Program> logger) =>
+{
+    var userId = user.FindFirstValue(ClaimTypes.NameIdentifier)!;
+
+    var share = await db.BillShares
+        .Include(s => s.Bill)
+        .FirstOrDefaultAsync(s => s.BillId == id && s.SharedWithUserId == userId);
+
+    if (share is null || share.Bill is null)
+    {
+        return Results.NotFound(new { error = "Shared bill not found" });
+    }
+
+    var bill = share.Bill;
+    if (bill.UserId == userId)
+    {
+        return Results.BadRequest(new { error = "Bill owner does not need approval request" });
+    }
+
+    if (bill.HouseholdId is not null)
+    {
+        return Results.BadRequest(new { error = "Payment approval requests are only for non-household shared bills" });
+    }
+
+    if (bill.IsPaid)
+    {
+        return Results.BadRequest(new { error = "Bill is already marked as paid" });
+    }
+
+    var existingPending = await db.BillPaymentApprovalRequests
+        .FirstOrDefaultAsync(r =>
+            r.BillId == id &&
+            r.RequesterUserId == userId &&
+            !r.Approved &&
+            !r.Rejected);
+
+    if (existingPending is not null)
+    {
+        return Results.BadRequest(new { error = "A payment approval request is already pending for this bill" });
+    }
+
+    var request = new BillPaymentApprovalRequest
+    {
+        Id = Guid.NewGuid().ToString(),
+        BillId = bill.Id,
+        OwnerUserId = bill.UserId,
+        RequesterUserId = userId,
+        RequestedAt = DateTime.UtcNow,
+        Approved = false,
+        Rejected = false
+    };
+
+    db.BillPaymentApprovalRequests.Add(request);
+    await db.SaveChangesAsync();
+
+    // Best-effort notification email to owner
+    try
+    {
+        var ownerUser = await db.Users.FirstOrDefaultAsync(u => u.Id == bill.UserId);
+        var requesterUser = await db.Users.FirstOrDefaultAsync(u => u.Id == userId);
+
+        if (ownerUser is not null && requesterUser is not null && !string.IsNullOrWhiteSpace(ownerUser.Email))
+        {
+            var webAppUrl = config["AppLinks:WebAppUrl"] ?? string.Empty;
+            var reviewUrl = string.IsNullOrWhiteSpace(webAppUrl)
+                ? string.Empty
+                : $"{webAppUrl.TrimEnd('/')}/Bills/Calendar";
+
+            var reviewLinkHtml = string.IsNullOrWhiteSpace(reviewUrl)
+                ? string.Empty
+                : $"<p><a href=\"{reviewUrl}\">Review payment requests</a></p>";
+
+            var html = $@"
+                <h2>Payment approval request</h2>
+                <p><strong>{requesterUser.Username}</strong> requested approval to mark a shared bill as paid.</p>
+                <p><strong>Bill:</strong> {bill.BillName}</p>
+                <p><strong>Amount:</strong> {bill.Amount:C}</p>
+                <p><strong>Due Date:</strong> {bill.Date:MMMM dd, yyyy}</p>
+                {reviewLinkHtml}
+            ";
+
+            await emailSender.SendAsync(ownerUser.Email, $"Payment approval request for {bill.BillName}", html);
+        }
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "Failed to send payment approval email for bill {BillId}", bill.Id);
+    }
+
+    return Results.Ok(new { message = "Payment approval request sent to bill owner" });
+})
+.RequireAuthorization()
+.WithName("RequestBillPaymentApproval");
+
+// GET /bills/payment-approval-requests/pending-owner - Pending approval requests for current owner
+app.MapGet("/bills/payment-approval-requests/pending-owner", async (BillsDbContext db, ClaimsPrincipal user) =>
+{
+    var userId = user.FindFirstValue(ClaimTypes.NameIdentifier)!;
+
+    var requests = await db.BillPaymentApprovalRequests
+        .Where(r => r.OwnerUserId == userId && !r.Approved && !r.Rejected)
+        .Include(r => r.Bill)
+        .Include(r => r.RequesterUser)
+        .OrderByDescending(r => r.RequestedAt)
+        .Select(r => new
+        {
+            r.Id,
+            r.BillId,
+            BillName = r.Bill!.BillName,
+            r.Bill.Amount,
+            r.Bill.Date,
+            RequesterUserId = r.RequesterUserId,
+            RequesterUsername = r.RequesterUser!.Username,
+            r.RequestedAt
+        })
+        .ToListAsync();
+
+    return Results.Ok(requests);
+})
+.RequireAuthorization()
+.WithName("GetPendingOwnerPaymentApprovalRequests");
+
+// GET /bills/payment-approval-requests/my-pending - Pending requests sent by current user
+app.MapGet("/bills/payment-approval-requests/my-pending", async (BillsDbContext db, ClaimsPrincipal user) =>
+{
+    var userId = user.FindFirstValue(ClaimTypes.NameIdentifier)!;
+
+    var requests = await db.BillPaymentApprovalRequests
+        .Where(r => r.RequesterUserId == userId && !r.Approved && !r.Rejected)
+        .Include(r => r.Bill)
+        .OrderByDescending(r => r.RequestedAt)
+        .Select(r => new
+        {
+            r.Id,
+            r.BillId,
+            BillName = r.Bill!.BillName,
+            r.RequestedAt
+        })
+        .ToListAsync();
+
+    return Results.Ok(requests);
+})
+.RequireAuthorization()
+.WithName("GetMyPendingPaymentApprovalRequests");
+
+// POST /bills/payment-approval-requests/{requestId}/approve - Owner approves and marks bill paid
+app.MapPost("/bills/payment-approval-requests/{requestId}/approve", async (string requestId, BillsDbContext db, ClaimsPrincipal user, BillsApi.Services.IEmailSender emailSender, IConfiguration config, ILogger<Program> logger) =>
+{
+    var userId = user.FindFirstValue(ClaimTypes.NameIdentifier)!;
+    var ownerUsername = user.FindFirstValue(ClaimTypes.Name) ?? "Bill owner";
+
+    var request = await db.BillPaymentApprovalRequests
+        .Include(r => r.Bill)
+        .Include(r => r.RequesterUser)
+        .FirstOrDefaultAsync(r => r.Id == requestId && r.OwnerUserId == userId);
+
+    if (request is null || request.Bill is null || request.RequesterUser is null)
+    {
+        return Results.NotFound(new { error = "Payment approval request not found" });
+    }
+
+    if (request.Approved)
+    {
+        return Results.BadRequest(new { error = "Request already approved" });
+    }
+
+    if (request.Rejected)
+    {
+        return Results.BadRequest(new { error = "Request already rejected" });
+    }
+
+    request.Approved = true;
+    request.RespondedAt = DateTime.UtcNow;
+    request.Bill.IsPaid = true;
+    request.Bill.PaidDate = DateTime.UtcNow;
+
+    await db.SaveChangesAsync();
+
+    // Best-effort notification email to requester
+    try
+    {
+        if (!string.IsNullOrWhiteSpace(request.RequesterUser.Email))
+        {
+            var webAppUrl = config["AppLinks:WebAppUrl"] ?? string.Empty;
+            var reviewUrl = string.IsNullOrWhiteSpace(webAppUrl)
+                ? string.Empty
+                : $"{webAppUrl.TrimEnd('/')}/Bills/Calendar";
+
+            var reviewLinkHtml = string.IsNullOrWhiteSpace(reviewUrl)
+                ? string.Empty
+                : $"<p><a href=\"{reviewUrl}\">View your bills</a></p>";
+
+            var html = $@"
+                <h2>Payment request approved</h2>
+                <p><strong>{ownerUsername}</strong> approved your payment request.</p>
+                <p><strong>Bill:</strong> {request.Bill.BillName}</p>
+                <p><strong>Amount:</strong> {request.Bill.Amount:C}</p>
+                {reviewLinkHtml}
+            ";
+
+            await emailSender.SendAsync(request.RequesterUser.Email, $"Payment request approved for {request.Bill.BillName}", html);
+        }
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "Failed to send payment-approval approval email for request {RequestId}", request.Id);
+    }
+
+    return Results.Ok(new { message = "Payment request approved and bill marked paid" });
+})
+.RequireAuthorization()
+.WithName("ApproveBillPaymentRequest");
+
+// POST /bills/payment-approval-requests/{requestId}/reject - Owner rejects payment request
+app.MapPost("/bills/payment-approval-requests/{requestId}/reject", async (string requestId, BillsDbContext db, ClaimsPrincipal user, BillsApi.Services.IEmailSender emailSender, IConfiguration config, ILogger<Program> logger) =>
+{
+    var userId = user.FindFirstValue(ClaimTypes.NameIdentifier)!;
+    var ownerUsername = user.FindFirstValue(ClaimTypes.Name) ?? "Bill owner";
+
+    var request = await db.BillPaymentApprovalRequests
+        .Include(r => r.Bill)
+        .Include(r => r.RequesterUser)
+        .FirstOrDefaultAsync(r => r.Id == requestId && r.OwnerUserId == userId);
+
+    if (request is null || request.Bill is null || request.RequesterUser is null)
+    {
+        return Results.NotFound(new { error = "Payment approval request not found" });
+    }
+
+    if (request.Approved)
+    {
+        return Results.BadRequest(new { error = "Request already approved" });
+    }
+
+    if (request.Rejected)
+    {
+        return Results.BadRequest(new { error = "Request already rejected" });
+    }
+
+    request.Rejected = true;
+    request.RespondedAt = DateTime.UtcNow;
+
+    await db.SaveChangesAsync();
+
+    // Best-effort notification email to requester
+    try
+    {
+        if (!string.IsNullOrWhiteSpace(request.RequesterUser.Email))
+        {
+            var webAppUrl = config["AppLinks:WebAppUrl"] ?? string.Empty;
+            var reviewUrl = string.IsNullOrWhiteSpace(webAppUrl)
+                ? string.Empty
+                : $"{webAppUrl.TrimEnd('/')}/Bills/Calendar";
+
+            var reviewLinkHtml = string.IsNullOrWhiteSpace(reviewUrl)
+                ? string.Empty
+                : $"<p><a href=\"{reviewUrl}\">Review your shared bills</a></p>";
+
+            var html = $@"
+                <h2>Payment request rejected</h2>
+                <p><strong>{ownerUsername}</strong> rejected your payment request.</p>
+                <p><strong>Bill:</strong> {request.Bill.BillName}</p>
+                <p><strong>Amount:</strong> {request.Bill.Amount:C}</p>
+                {reviewLinkHtml}
+            ";
+
+            await emailSender.SendAsync(request.RequesterUser.Email, $"Payment request rejected for {request.Bill.BillName}", html);
+        }
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "Failed to send payment-approval rejection email for request {RequestId}", request.Id);
+    }
+
+    return Results.Ok(new { message = "Payment request rejected" });
+})
+.RequireAuthorization()
+.WithName("RejectBillPaymentRequest");
+
+// GET /bills/share-invitations/pending - Pending bill share invitations for current user
+app.MapGet("/bills/share-invitations/pending", async (BillsDbContext db, ClaimsPrincipal user) =>
+{
+    var userId = user.FindFirstValue(ClaimTypes.NameIdentifier)!;
+
+    var invitations = await db.BillShareInvitations
+        .Where(i => i.ToUserId == userId && !i.Accepted && !i.Declined && i.ExpiresAt > DateTime.UtcNow)
+        .Include(i => i.Bill)
+        .Include(i => i.FromUser)
+        .OrderByDescending(i => i.CreatedAt)
+        .Select(i => new
+        {
+            i.Id,
+            i.BillId,
+            BillName = i.Bill!.BillName,
+            i.Bill.Amount,
+            i.Bill.Date,
+            FromUserId = i.FromUserId,
+            FromUsername = i.FromUser!.Username,
+            i.ToEmail,
+            i.CreatedAt,
+            i.ExpiresAt
+        })
+        .ToListAsync();
+
+    return Results.Ok(invitations);
+})
+.RequireAuthorization()
+.WithName("GetPendingBillShareInvitations");
+
+// POST /bills/share-invitations/accept - Accept an invitation token
+app.MapPost("/bills/share-invitations/accept", async (BillShareInvitationActionRequest request, BillsDbContext db, ClaimsPrincipal user) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Token))
+    {
+        return Results.BadRequest(new { error = "Token is required" });
+    }
+
+    var userId = user.FindFirstValue(ClaimTypes.NameIdentifier)!;
+
+    using var sha = System.Security.Cryptography.SHA256.Create();
+    var tokenHash = BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(request.Token))).Replace("-", "").ToLowerInvariant();
+
+    var invitation = await db.BillShareInvitations
+        .Include(i => i.Bill)
+        .FirstOrDefaultAsync(i => i.TokenHash == tokenHash && i.ToUserId == userId);
+
+    if (invitation is null)
+    {
+        return Results.BadRequest(new { error = "Invalid invitation token" });
+    }
+
+    if (invitation.Accepted)
+    {
+        return Results.BadRequest(new { error = "Invitation was already accepted" });
+    }
+
+    if (invitation.Declined)
+    {
+        return Results.BadRequest(new { error = "Invitation was already declined" });
+    }
+
+    if (invitation.ExpiresAt <= DateTime.UtcNow)
+    {
+        return Results.BadRequest(new { error = "Invitation has expired" });
+    }
+
+    var existingShare = await db.BillShares
+        .FirstOrDefaultAsync(s => s.BillId == invitation.BillId && s.SharedWithUserId == userId);
+
+    if (existingShare is null)
+    {
+        var share = new BillShare
+        {
+            BillId = invitation.BillId,
+            SharedByUserId = invitation.FromUserId,
+            SharedWithUserId = invitation.ToUserId,
+            SharedAt = DateTime.UtcNow
+        };
+        db.BillShares.Add(share);
+    }
+
+    invitation.Accepted = true;
+    invitation.RespondedAt = DateTime.UtcNow;
+
+    await db.SaveChangesAsync();
+
+    return Results.Ok(new { message = "Bill share accepted", invitation.BillId, BillName = invitation.Bill!.BillName });
+})
+.RequireAuthorization()
+.WithName("AcceptBillShareInvitation");
+
+// POST /bills/share-invitations/decline - Decline an invitation token
+app.MapPost("/bills/share-invitations/decline", async (BillShareInvitationActionRequest request, BillsDbContext db, ClaimsPrincipal user) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Token))
+    {
+        return Results.BadRequest(new { error = "Token is required" });
+    }
+
+    var userId = user.FindFirstValue(ClaimTypes.NameIdentifier)!;
+
+    using var sha = System.Security.Cryptography.SHA256.Create();
+    var tokenHash = BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(request.Token))).Replace("-", "").ToLowerInvariant();
+
+    var invitation = await db.BillShareInvitations
+        .FirstOrDefaultAsync(i => i.TokenHash == tokenHash && i.ToUserId == userId);
+
+    if (invitation is null)
+    {
+        return Results.BadRequest(new { error = "Invalid invitation token" });
+    }
+
+    if (invitation.Accepted)
+    {
+        return Results.BadRequest(new { error = "Invitation was already accepted" });
+    }
+
+    if (invitation.Declined)
+    {
+        return Results.BadRequest(new { error = "Invitation was already declined" });
+    }
+
+    invitation.Declined = true;
+    invitation.RespondedAt = DateTime.UtcNow;
+
+    await db.SaveChangesAsync();
+
+    return Results.Ok(new { message = "Bill share declined" });
+})
+.RequireAuthorization()
+.WithName("DeclineBillShareInvitation");
+
+// POST /bills/share-invitations/{invitationId}/accept - Accept an invitation by id
+app.MapPost("/bills/share-invitations/{invitationId}/accept", async (string invitationId, BillsDbContext db, ClaimsPrincipal user) =>
+{
+    var userId = user.FindFirstValue(ClaimTypes.NameIdentifier)!;
+
+    var invitation = await db.BillShareInvitations
+        .Include(i => i.Bill)
+        .FirstOrDefaultAsync(i => i.Id == invitationId && i.ToUserId == userId);
+
+    if (invitation is null)
+    {
+        return Results.NotFound(new { error = "Invitation not found" });
+    }
+
+    if (invitation.Accepted)
+    {
+        return Results.BadRequest(new { error = "Invitation was already accepted" });
+    }
+
+    if (invitation.Declined)
+    {
+        return Results.BadRequest(new { error = "Invitation was already declined" });
+    }
+
+    if (invitation.ExpiresAt <= DateTime.UtcNow)
+    {
+        return Results.BadRequest(new { error = "Invitation has expired" });
+    }
+
+    var existingShare = await db.BillShares
+        .FirstOrDefaultAsync(s => s.BillId == invitation.BillId && s.SharedWithUserId == userId);
+
+    if (existingShare is null)
+    {
+        var share = new BillShare
+        {
+            BillId = invitation.BillId,
+            SharedByUserId = invitation.FromUserId,
+            SharedWithUserId = invitation.ToUserId,
+            SharedAt = DateTime.UtcNow
+        };
+        db.BillShares.Add(share);
+    }
+
+    invitation.Accepted = true;
+    invitation.RespondedAt = DateTime.UtcNow;
+
+    await db.SaveChangesAsync();
+
+    return Results.Ok(new { message = "Bill share accepted", invitation.BillId, BillName = invitation.Bill!.BillName });
+})
+.RequireAuthorization()
+.WithName("AcceptBillShareInvitationById");
+
+// POST /bills/share-invitations/{invitationId}/decline - Decline an invitation by id
+app.MapPost("/bills/share-invitations/{invitationId}/decline", async (string invitationId, BillsDbContext db, ClaimsPrincipal user) =>
+{
+    var userId = user.FindFirstValue(ClaimTypes.NameIdentifier)!;
+
+    var invitation = await db.BillShareInvitations
+        .FirstOrDefaultAsync(i => i.Id == invitationId && i.ToUserId == userId);
+
+    if (invitation is null)
+    {
+        return Results.NotFound(new { error = "Invitation not found" });
+    }
+
+    if (invitation.Accepted)
+    {
+        return Results.BadRequest(new { error = "Invitation was already accepted" });
+    }
+
+    if (invitation.Declined)
+    {
+        return Results.BadRequest(new { error = "Invitation was already declined" });
+    }
+
+    invitation.Declined = true;
+    invitation.RespondedAt = DateTime.UtcNow;
+
+    await db.SaveChangesAsync();
+
+    return Results.Ok(new { message = "Bill share declined" });
+})
+.RequireAuthorization()
+.WithName("DeclineBillShareInvitationById");
 
 // POST /bills/{id}/share - Share a specific bill with another user by email
 app.MapPost("/bills/{id}/share", async (int id, ShareBillRequest request, BillsDbContext db, ClaimsPrincipal user) =>

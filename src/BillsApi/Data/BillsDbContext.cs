@@ -47,6 +47,16 @@ public class BillsDbContext : DbContext
     /// </summary>
     public DbSet<BillShare> BillShares => Set<BillShare>();
 
+    /// <summary>
+    /// The BillShareInvitations table.
+    /// </summary>
+    public DbSet<BillShareInvitation> BillShareInvitations => Set<BillShareInvitation>();
+
+    /// <summary>
+    /// The BillPaymentApprovalRequests table.
+    /// </summary>
+    public DbSet<BillPaymentApprovalRequest> BillPaymentApprovalRequests => Set<BillPaymentApprovalRequest>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<Bill>(entity =>
@@ -138,6 +148,69 @@ public class BillsDbContext : DbContext
             entity.HasOne(e => e.SharedWithUser)
                   .WithMany()
                   .HasForeignKey(e => e.SharedWithUserId)
+                  .OnDelete(DeleteBehavior.NoAction);
+        });
+
+        modelBuilder.Entity<BillShareInvitation>(entity =>
+        {
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasMaxLength(450);
+            entity.Property(e => e.FromUserId).IsRequired().HasMaxLength(450);
+            entity.Property(e => e.ToUserId).IsRequired().HasMaxLength(450);
+            entity.Property(e => e.ToEmail).IsRequired().HasMaxLength(256);
+            entity.Property(e => e.TokenHash).IsRequired().HasMaxLength(128);
+            entity.Property(e => e.CreatedAt).IsRequired();
+            entity.Property(e => e.ExpiresAt).IsRequired();
+            entity.Property(e => e.Accepted).HasDefaultValue(false);
+            entity.Property(e => e.Declined).HasDefaultValue(false);
+
+            entity.HasIndex(e => e.TokenHash).IsUnique();
+            entity.HasIndex(e => e.ToUserId);
+            entity.HasIndex(e => new { e.BillId, e.ToUserId, e.Accepted, e.Declined });
+
+            entity.HasOne(e => e.Bill)
+                  .WithMany()
+                  .HasForeignKey(e => e.BillId)
+                  .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasOne(e => e.FromUser)
+                  .WithMany()
+                  .HasForeignKey(e => e.FromUserId)
+                  .OnDelete(DeleteBehavior.NoAction);
+
+            entity.HasOne(e => e.ToUser)
+                  .WithMany()
+                  .HasForeignKey(e => e.ToUserId)
+                  .OnDelete(DeleteBehavior.NoAction);
+        });
+
+        modelBuilder.Entity<BillPaymentApprovalRequest>(entity =>
+        {
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasMaxLength(450);
+            entity.Property(e => e.OwnerUserId).IsRequired().HasMaxLength(450);
+            entity.Property(e => e.RequesterUserId).IsRequired().HasMaxLength(450);
+            entity.Property(e => e.RequestedAt).IsRequired();
+            entity.Property(e => e.Approved).HasDefaultValue(false);
+            entity.Property(e => e.Rejected).HasDefaultValue(false);
+
+            entity.HasIndex(e => e.OwnerUserId);
+            entity.HasIndex(e => e.RequesterUserId);
+            entity.HasIndex(e => new { e.BillId, e.RequesterUserId, e.Approved, e.Rejected });
+
+            entity.HasOne(e => e.Bill)
+                  .WithMany()
+                  .HasForeignKey(e => e.BillId)
+                  .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasOne(e => e.OwnerUser)
+                  .WithMany()
+                  .HasForeignKey(e => e.OwnerUserId)
+                  .OnDelete(DeleteBehavior.NoAction);
+
+            entity.HasOne(e => e.RequesterUser)
+                  .WithMany()
+                  .HasForeignKey(e => e.RequesterUserId)
                   .OnDelete(DeleteBehavior.NoAction);
         });
 
